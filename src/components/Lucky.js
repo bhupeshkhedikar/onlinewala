@@ -1164,7 +1164,7 @@ export default function Lucky({ user }) {
 
             ================================================= */}
 
-            <div className="lucky-terms-text">
+            {/* <div className="lucky-terms-text">
 
               नियम आणि शर्तें- पोलीस भरती शूज – ₹४९९ फ्री  आणि
 
@@ -1172,7 +1172,7 @@ export default function Lucky({ user }) {
 
               भरल्यानंतरच मिळतील.
 
-            </div>
+            </div> */}
 
             {/* NO TICKET */}
 
