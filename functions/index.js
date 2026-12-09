@@ -9887,3 +9887,141 @@ exports.completeLuckyDrawSpin = onCall(
     return result;
   }
 );
+
+
+// =====================================================
+// ADMIN: CREATE USER WITHOUT CHANGING ADMIN SESSION
+// =====================================================
+exports.createAdminUser = onCall(
+  { region: "asia-south1", invoker: "public" },
+  async (request) => {
+    if (!request.auth) {
+      throw new HttpsError("unauthenticated", "Admin login required.");
+    }
+
+    // Reuse the existing role-based admin verification helper.
+    await verifyAdmin(request.auth.uid);
+
+    const data = request.data || {};
+    const name = String(data.name || "").trim();
+    const mobile = String(data.mobile || "").replace(/\D/g, "");
+    const email = String(data.email || "").trim().toLowerCase();
+    const gender = String(data.gender || "male");
+    const role = String(data.role || "user");
+
+    if (!name) {
+      throw new HttpsError("invalid-argument", "Full name is required.");
+    }
+
+    if (!/^[0-9]{10}$/.test(mobile)) {
+      throw new HttpsError("invalid-argument", "Enter a valid 10 digit mobile number.");
+    }
+
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new HttpsError("invalid-argument", "Enter a valid email address.");
+    }
+
+    const allowedRoles = ["user", "staff", "technician", "admin"];
+    if (!allowedRoles.includes(role)) {
+      throw new HttpsError("invalid-argument", "Invalid user role.");
+    }
+
+    const phoneNumber = `+91${mobile}`;
+    const defaultPassword = "123456";
+
+    // Generate a unique referral code on the server.
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let referralCode = "";
+    let referralCodeExists = true;
+
+    for (let attempt = 0; attempt < 10 && referralCodeExists; attempt++) {
+      referralCode = "OW";
+      for (let i = 0; i < 6; i++) {
+        referralCode += chars.charAt(Math.floor(Math.random() * chars.length));
+      }
+
+      const existingCode = await db
+        .collection("users")
+        .where("referralCode", "==", referralCode)
+        .limit(1)
+        .get();
+
+      referralCodeExists = !existingCode.empty;
+    }
+
+    if (referralCodeExists) {
+      throw new HttpsError("internal", "Could not generate a unique referral code. Please try again.");
+    }
+
+    let createdUser = null;
+
+    try {
+      const authUserData = {
+        phoneNumber,
+        password: defaultPassword,
+        displayName: name,
+      };
+
+      // Email is optional. Do not create a fake email for users without one.
+      if (email) {
+        authUserData.email = email;
+      }
+
+      createdUser = await admin.auth().createUser(authUserData);
+
+      await db.collection("users").doc(createdUser.uid).set({
+        name,
+        mobile,
+        phoneNumber,
+        email: email || "",
+        gender,
+        role,
+        referralCode,
+        referredBy: "",
+        referralFromURL: "",
+        referralReward: 0,
+        referralCount: 0,
+        applications: [],
+        tickets: 1,
+        walletBalance: 0,
+        availableBalance: 0,
+        pendingReferralAmount: 0,
+        createdBy: "admin",
+        mobileLoginEnabled: true,
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+
+      return {
+        success: true,
+        uid: createdUser.uid,
+        referralCode,
+        message: "User created successfully.",
+      };
+    } catch (error) {
+      // Roll back the Auth account if Firestore profile creation fails.
+      if (createdUser?.uid) {
+        await admin.auth().deleteUser(createdUser.uid).catch((cleanupError) => {
+          console.error("Failed to roll back newly created Auth user:", cleanupError);
+        });
+      }
+
+      if (
+        error.code === "auth/phone-number-already-exists" ||
+        error.code === "auth/email-already-exists"
+      ) {
+        throw new HttpsError(
+          "already-exists",
+          "This mobile number or email is already registered."
+        );
+      }
+
+      if (error instanceof HttpsError) {
+        throw error;
+      }
+
+      console.error("createAdminUser failed:", error);
+      throw new HttpsError("internal", "Unable to create user.");
+    }
+  }
+);
+
