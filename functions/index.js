@@ -9987,6 +9987,10 @@ exports.createAdminUser = onCall(
         availableBalance: 0,
         pendingReferralAmount: 0,
         createdBy: "admin",
+         // WhatsApp Opt-In
+        whatsappOptIn: true,
+        whatsappOptInUpdatedAt:
+          admin.firestore.FieldValue.serverTimestamp(),
         mobileLoginEnabled: true,
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
       });

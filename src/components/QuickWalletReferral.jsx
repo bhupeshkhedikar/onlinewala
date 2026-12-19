@@ -1,4 +1,3 @@
-
 import React, { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
@@ -500,6 +499,25 @@ export default function QuickWalletReferral({ user }) {
 
       </button>
 
+      {/* REQUIRED DOCUMENTS GUIDE */}
+      <button
+        type="button"
+        className="quick-documents-card"
+        onClick={() => navigate("/documents-guide")}
+        aria-label="आवश्यक कागदपत्रे पहा"
+      >
+        <div className="quick-action-icon" aria-hidden="true">
+          📋
+        </div>
+
+        <div className="quick-action-content">
+          <strong>आवश्यक कागदपत्रे</strong>
+          <small>कागदपत्रांची यादी पहा</small>
+        </div>
+
+        <div className="quick-action-arrow" aria-hidden="true">›</div>
+      </button>
+
       {/* =====================================================
           WHATSAPP JOB UPDATES GROUP
       ===================================================== */}
@@ -519,14 +537,9 @@ export default function QuickWalletReferral({ user }) {
         </div>
 
         <div className="quick-action-content">
-          <span>ONLINEWALA COMMUNITY</span>
-
-          <strong>रोजगार अपडेट्स ग्रुपमध्ये Join व्हा!</strong>
-
-          <small>
-            रोजच्या सरकारी व खाजगी नोकऱ्या, भरती, परीक्षा,
-            ऑनलाइन फॉर्म आणि महत्त्वाच्या अपडेट्स थेट WhatsApp वर.
-          </small>
+          <span>ONLINEWALAA COMMUNITY</span>
+          <strong>रोजगार अपडेट्स</strong>
+          <small>WhatsApp ग्रुपमध्ये सामील व्हा</small>
         </div>
 
         <div className="quick-whatsapp-join">

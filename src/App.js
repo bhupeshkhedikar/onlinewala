@@ -26,7 +26,7 @@ import AgeCalculator from "./components/AgeCalculator";
 import Referral from "./components/Referral";
 import Wallet from "./components/Wallet";
 import AddMoney from "./components/AddMoney";
-import QuickWalletReferral from "./components/QuickWalletReferral";
+import QuickWalletReferral from "./components/QuickWalletReferral.jsx";
 import InvoiceDashboard from "./components/admin/InvoiceDashboard";
 import AdminDashboard from "./components/admin/AdminDashboard";
 import AdminReferrals from "./components/admin/AdminReferrals";
@@ -53,6 +53,7 @@ import RefundCancellationPolicy from "./components/RefundCancellationPolicy";
 import LuckyDrawAdmin from "./components/admin/LuckyDrawAdmin";
 import OnlinewalaQuickPrint from "./components/OnlinewalaQuickPrint";
 // import WeddingInvitation from "./components/Wedding/WeddingInvitation";
+import DocumentsGuide from "./components/DocumentsGuide.jsx";
 
 const Home = ({ authUser, userData }) => (
   <>
@@ -299,6 +300,11 @@ export default function App() {
   path="/terms"
   element={<TermsConditions />}
 />
+<Route
+  path="/documents-guide"
+  element={<DocumentsGuide />}
+/>
+
 <Route path="/privacy" element={<PrivacyPolicy />} />
 <Route
   path="/refund-policy"
