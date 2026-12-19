@@ -1,12 +1,29 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
+import { flushSync } from "react-dom";
 import { db, storage } from "./firebase";
 // 🔥 NAYA: 'increment' ko import kiya gaya hai
-import { doc, updateDoc, increment, collection, getDocs, addDoc, serverTimestamp, query, where } from "firebase/firestore";
+import { doc, updateDoc, increment, collection, getDocs, addDoc, serverTimestamp, query, where, arrayUnion, arrayRemove, onSnapshot, runTransaction } from "firebase/firestore";
 import { getFunctions, httpsCallable } from "firebase/functions";
 import { ref, uploadBytes, getDownloadURL, uploadBytesResumable, deleteObject } from "firebase/storage";
 import "./AddApplication.css";
 import html2canvas from "html2canvas";
 import jsPDF from "jspdf";
+
+function ServiceIcon({ name }) {
+    const paths = {
+        application: "M6 3h9l4 4v14H6z M14 3v5h5 M9 13h6 M9 17h5",
+        upload: "M12 16V3 M7 8l5-5 5 5 M4 15v6h16v-6",
+        folder: "M3 6h7l2 2h9v12H3z",
+        library: "M4 3h12v17H4z M8 7h4 M8 11h4 M19 6h2v15H7",
+        history: "M3 12a9 9 0 1 0 2-6 M3 4v6h6 M12 7v5l4 2",
+        search: "M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14 M15 15l6 6",
+        download: "M12 3v12 M7 10l5 5 5-5 M4 17v4h16v-4",
+        trash: "M4 6h16 M9 6V3h6v3 M6 6l1 15h10l1-15 M10 10v7 M14 10v7",
+        file: "M6 3h9l4 4v14H6z M14 3v5h5",
+        close: "M6 6l12 12 M18 6L6 18"
+    };
+    return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name] || paths.file} /></svg>;
+}
 
 export default function AddApplication({ userId, user }) {
     // --- STATES ---
@@ -15,10 +32,57 @@ export default function AddApplication({ userId, user }) {
     const [formFile, setFormFile] = useState(null);
     const [docFile, setDocFile] = useState(null);
     const [isSubmittingApp, setIsSubmittingApp] = useState(false);
+    const [isUploadingDocs, setIsUploadingDocs] = useState(false);
+    const submitLockRef = useRef(false);
+    const docsUploadLockRef = useRef(false);
+    const mountedRef = useRef(false);
+    const activeUserRef = useRef(userId);
+    const invoiceQueueRef = useRef(Promise.resolve());
+    const invoiceElementRef = useRef(null);
+    const [liveProfile, setLiveProfile] = useState(null);
+    const [pendingAppId, setPendingAppId] = useState("");
+    const [saveNotice, setSaveNotice] = useState(null);
+    const [backgroundCount, setBackgroundCount] = useState(0);
+    const [fileInputVersion, setFileInputVersion] = useState(0);
+
+    // Show Firestore local writes immediately (including offline pending writes).
+    // The UI never calls an unconfirmed write "saved".
+    const liveData = liveProfile?.uid === userId ? liveProfile.data : null;
+    const applications = liveData ? (liveData.applications || []) : (user?.applications || []);
+    const savedDocuments = liveData ? (liveData.documents || []) : (user?.documents || []);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => { mountedRef.current = false; };
+    }, []);
+
+    useEffect(() => {
+        activeUserRef.current = userId;
+        setSaveNotice(null);
+        setPendingAppId("");
+        setPreviewIndex(null);
+        setApplicationSearch("");
+        setPaymentFilter("all");
+        setDocumentSearch("");
+        if (!userId) return;
+        return onSnapshot(doc(db, "users", userId), { includeMetadataChanges: true }, snap => {
+            if (snap.exists()) setLiveProfile({ uid: userId, data: snap.data() });
+        }, error => console.error("Application live update failed:", error));
+    }, [userId]);
+
+    useEffect(() => {
+        if (!isSubmittingApp && !backgroundCount && !isUploadingDocs) return;
+        const warn = event => {
+            event.preventDefault();
+            event.returnValue = "";
+        };
+        window.addEventListener("beforeunload", warn);
+        return () => window.removeEventListener("beforeunload", warn);
+    }, [isSubmittingApp, backgroundCount, isUploadingDocs]);
+
 
     const [docFiles, setDocFiles] = useState([]);
     const [docMeta, setDocMeta] = useState([]);
-    const [isUploadingDocs, setIsUploadingDocs] = useState(false);
 
     const [previewIndex, setPreviewIndex] = useState(null);
     const [zoom, setZoom] = useState(1);
@@ -26,6 +90,18 @@ export default function AddApplication({ userId, user }) {
     // 🔥 INVOICE STATE
     const [invoiceData, setInvoiceData] = useState(null);
     const [activeTab, setActiveTab] = useState("create");
+    const [applicationSearch, setApplicationSearch] = useState("");
+    const [paymentFilter, setPaymentFilter] = useState("all");
+    const [documentSearch, setDocumentSearch] = useState("");
+    const previewDialogRef = useRef(null);
+    const previewOpen = previewIndex !== null && Boolean(savedDocuments[previewIndex]);
+
+    useEffect(() => {
+        if (!previewOpen) return;
+        const dialog = previewDialogRef.current;
+        if (dialog && !dialog.open) dialog.showModal();
+        return () => { if (dialog?.open) dialog.close(); };
+    }, [previewOpen]);
 
     // Category-wise WhatsApp PDF library + application-specific attachments
     const [pdfCategories, setPdfCategories] = useState([]);
@@ -218,37 +294,105 @@ export default function AddApplication({ userId, user }) {
     };
     const removeExtraService = (i) => setExtraServices(extraServices.filter((_, index) => index !== i));
 
-    // --- ADD APPLICATION ---
-    const uploadFile = async (file, path) => {
+    // --- FAST APPLICATION SAVE ---
+   const makeId = () => doc(collection(db, "users")).id;
+
+    const safeFileName = (fileName) =>
+        String(fileName || "file").replace(/[\\/]/g, "_").slice(0, 180);
+
+    const uploadFile = async (file, path, id) => {
         if (!file) return "";
-        const fileRef = ref(storage, `${path}/${Date.now()}_${file.name}`);
+        const fileRef = ref(storage, `${path}/${id}_${safeFileName(file.name)}`);
         await uploadBytes(fileRef, file);
-        return await getDownloadURL(fileRef);
+        return getDownloadURL(fileRef);
+    };
+
+    // Read the current array inside a transaction rather than overwriting
+    // it with a stale copy from a previous render.
+    const changeSavedApplication = async (targetUserId, appId, changes) => {
+        const userRef = doc(db, "users", targetUserId);
+        await runTransaction(db, async tx => {
+            const snapshot = await tx.get(userRef);
+            if (!snapshot.exists()) throw new Error("Customer not found.");
+            const apps = snapshot.data().applications || [];
+            const index = apps.findIndex(app => app.applicationId === appId);
+            if (index === -1) throw new Error("Application no longer exists.");
+            const next = [...apps];
+            next[index] = { ...next[index], ...changes };
+            tx.update(userRef, { applications: next });
+        });
     };
 
     const handleAdd = async () => {
-        if (!user || !form.name.trim()) return alert("Service Name is required.");
+        if (submitLockRef.current) return;
+        if (!user || !userId || !form.name.trim()) {
+            return alert("Service Name is required.");
+        }
+        if (![baseTotal, subtotal, rawDiscount, total].every(Number.isFinite) ||
+            Number(form.govtFee || 0) < 0 || Number(form.serviceCharge || 0) < 0 ||
+            extraServices.some(item => ![item.govtFee, item.serviceCharge].every(v =>
+                Number.isFinite(Number(v || 0)) && Number(v || 0) >= 0))) {
+            return alert("Enter valid non-negative amounts.");
+        }
+        if (individualPdfFiles.some(file =>
+            file.type !== "application/pdf" && !/\.pdf$/i.test(file.name))) {
+            return alert("Only PDF files are allowed for WhatsApp attachments.");
+        }
+
+        const targetUid = userId;
+        const customerName = user.name || "Customer";
+        const applicationId = makeId();
+        const category = pdfCategories.find(item => item.id === selectedCategoryId);
+        const categoryDocuments = (category?.documents || []).filter(item =>
+            item.active !== false && selectedLibraryDocumentIds.includes(item.id)
+        );
+        if (categoryDocuments.length + individualPdfFiles.length > 15) {
+            return alert("Select a maximum of 15 additional WhatsApp PDFs.");
+        }
+
+        submitLockRef.current = true;
         setIsSubmittingApp(true);
+        setPendingAppId(applicationId);
+        const showNotice = (type, text) => {
+            if (mountedRef.current && activeUserRef.current === targetUid) {
+                setSaveNotice({ type, text });
+            }
+        };
+        showNotice("pending", formFile || docFile || individualPdfFiles.length
+            ? "Uploading selected files… Keep this page open."
+            : "Saving application… Waiting for Firebase confirmation.");
 
+        let newApp;
+        let slowTimer = setTimeout(() => {
+            showNotice("pending", "Network is slow. Selected files are still uploading. Keep this page open.");
+        }, 4000);
         try {
-            const formUrl = await uploadFile(formFile, `forms/${userId}`);
-            const docsUrl = await uploadFile(docFile, `docs/${userId}`);
-            const category = pdfCategories.find(item => item.id === selectedCategoryId);
-            const categoryDocuments = (category?.documents || []).filter(item =>
-                item.active !== false && selectedLibraryDocumentIds.includes(item.id)
-            );
-            const individualDocuments = await Promise.all(individualPdfFiles.map(async file => {
-                if (file.type !== "application/pdf") throw new Error(`${file.name} is not a PDF file.`);
-                const storagePath = `application-documents/custom/${userId}/${Date.now()}_${file.name}`;
-                const fileRef = ref(storage, storagePath);
-                await uploadBytes(fileRef, file, { contentType: "application/pdf" });
-                return { title: file.name.replace(/\.pdf$/i, ""), type: "individual", storagePath, url: await getDownloadURL(fileRef) };
-            }));
+            // Upload independent files together; no redundant serial waits.
+            const [formUrl, docsUrl, individualDocuments] = await Promise.all([
+                uploadFile(formFile, `forms/${targetUid}`, applicationId),
+                uploadFile(docFile, `docs/${targetUid}`, applicationId),
+                Promise.all(individualPdfFiles.map(async (file, index) => {
+                    const storagePath = `application-documents/custom/${targetUid}/${applicationId}_${index}_${safeFileName(file.name)}`;
+                    const fileRef = ref(storage, storagePath);
+                    await uploadBytes(fileRef, file, { contentType: "application/pdf" });
+                    return {
+                        title: file.name.replace(/\.pdf$/i, ""),
+                        type: "individual", storagePath, url: await getDownloadURL(fileRef)
+                    };
+                }))
+            ]);
 
-            const newApp = {
+            const documentStoragePaths = [...new Set([
+                ...categoryDocuments.map(item => item.storagePath).filter(Boolean),
+                ...individualDocuments.map(item => item.storagePath).filter(Boolean)
+            ])];
+
+            newApp = {
                 ...form,
-                govtFee: Number(form.govtFee),
-                serviceCharge: Number(form.serviceCharge),
+                name: form.name.trim(),
+                applicationId,
+                govtFee: Number(form.govtFee || 0),
+                serviceCharge: Number(form.serviceCharge || 0),
                 extraServices,
                 subtotal,
                 discountType: form.discountType,
@@ -261,119 +405,164 @@ export default function AddApplication({ userId, user }) {
                 documentCategoryId: selectedCategoryId || "",
                 documentCategoryName: category?.name || "",
                 categoryDocuments,
-                individualDocuments
+                individualDocuments,
+                whatsappDocumentStoragePaths: documentStoragePaths,
+                whatsappStatus: "preparing"
             };
 
-            const updatedApps = [...(user?.applications || []), newApp];
-            
-            // 🔥 NAYA CODE: Application save karne ke sath tickets badhao
-            await updateDoc(doc(db, "users", userId), { 
-                applications: updatedApps,
-                tickets: increment(1) // Ek form = Ek free spin ticket!
+            clearTimeout(slowTimer);
+            showNotice("pending", "Application queued. Waiting for server confirmation…");
+            slowTimer = setTimeout(() => {
+                showNotice("pending", "Network is slow or offline. Save is still pending. Keep this page open; do not submit again.");
+            }, 4000);
+
+            // One atomic write. Firestore retries its own write; no manual
+            // timeout/retry that could add another ticket.
+            await updateDoc(doc(db, "users", targetUid), {
+                applications: arrayUnion(newApp),
+                tickets: increment(1)
             });
 
-            // Generate the same styled invoice PDF, upload it to Firebase Storage,
-            // then ask the Cloud Function to send it with the selected PDFs.
-            // Application saving must remain successful even if WhatsApp sending fails.
-            try {
-                const invoiceResult = await handleDownloadInvoice(newApp, true);
-                if (!invoiceResult?.blob) {
-                    throw new Error("Invoice PDF could not be generated.");
-                }
-
-                const invoiceStoragePath = `application-invoices/${userId}/${Date.now()}_${invoiceResult.fileName}`;
-                const invoiceRef = ref(storage, invoiceStoragePath);
-                await uploadBytes(invoiceRef, invoiceResult.blob, {
-                    contentType: "application/pdf"
-                });
-
-                const documentStoragePaths = [
-                    ...categoryDocuments.map(item => item.storagePath).filter(Boolean),
-                    ...individualDocuments.map(item => item.storagePath).filter(Boolean)
-                ];
-
-                // Save the generated invoice path and exact selected attachments with this application.
-                const applicationWithFiles = {
-                    ...newApp,
-                    invoiceStoragePath,
-                    whatsappDocumentStoragePaths: documentStoragePaths
-                };
-                const appsWithInvoice = [...updatedApps];
-                appsWithInvoice[appsWithInvoice.length - 1] = applicationWithFiles;
-                await updateDoc(doc(db, "users", userId), {
-                    applications: appsWithInvoice
-                });
-
-                const functions = getFunctions(undefined, "asia-south1");
-                const sendApplicationWhatsAppDocuments = httpsCallable(
-                    functions,
-                    "sendApplicationWhatsAppDocuments"
-                );
-
-                const whatsappResult = await sendApplicationWhatsAppDocuments({
-                    userId,
-                    applicationName: newApp.name,
-                    subtotal: Number(newApp.subtotal || 0),
-                    discountAmount: Number(newApp.discountAmount || 0),
-                    total: Number(newApp.total || 0),
-                    invoiceStoragePath,
-                    documentStoragePaths
-                });
-
-                console.log("WhatsApp document delivery response:", whatsappResult.data);
-            } catch (whatsappError) {
-                console.error("WhatsApp invoice/documents sending failed:", whatsappError);
-                // The application and ticket are already saved. WhatsApp failure won't roll them back.
+            if (mountedRef.current && activeUserRef.current === targetUid) {
+                setForm({ name: "", govtFee: "", serviceCharge: "", paid: true, note: "", discountType: "amount", discountValue: "" });
+                setExtraServices([]);
+                setFormFile(null);
+                setDocFile(null);
+                setSelectedCategoryId("");
+                setSelectedLibraryDocumentIds([]);
+                setIndividualPdfFiles([]);
+                setFileInputVersion(prev => prev + 1);
             }
+            showNotice("success", "Application saved! 1 Free Spin Ticket added. Invoice and WhatsApp are processing separately.");
+            if (mountedRef.current) setBackgroundCount(prev => prev + 1);
 
-            // Reset fields
-            setForm({ name: "", govtFee: "", serviceCharge: "", paid: true, note: "", discountType: "amount", discountValue: "" });
-            setExtraServices([]);
-            setFormFile(null);
-            setDocFile(null);
-            setSelectedCategoryId("");
-            setSelectedLibraryDocumentIds([]);
-            setIndividualPdfFiles([]);
-            
-            alert("Application submitted & 1 Free Spin Ticket added! 🎉");
+            // Deliberately not awaited by Save. The button unlocks immediately
+            // after Firestore confirms the application and ticket.
+            void processInvoiceAndWhatsApp(newApp, targetUid, customerName)
+                .finally(() => {
+                    if (mountedRef.current) setBackgroundCount(prev => Math.max(0, prev - 1));
+                });
+        } catch (error) {
+            console.error("Application save failed:", error);
+            showNotice("error", "Application not confirmed. " + (error?.message || "Please check the network and permissions."));
+        } finally {
+            clearTimeout(slowTimer);
+            submitLockRef.current = false;
+            if (mountedRef.current) {
+                setIsSubmittingApp(false);
+                setPendingAppId("");
+            }
+        }
+    };
 
+    const processInvoiceAndWhatsApp = async (app, targetUid, customerName) => {
+        let requestStarted = false;
+        try {
+            const invoiceResult = await handleDownloadInvoice(app, true, customerName);
+            if (!invoiceResult?.blob) throw new Error("Invoice PDF could not be generated.");
+            const invoiceStoragePath = `application-invoices/${targetUid}/${app.applicationId}_${invoiceResult.fileName}`;
+            await uploadBytes(ref(storage, invoiceStoragePath), invoiceResult.blob, {
+                contentType: "application/pdf"
+            });
+
+            await changeSavedApplication(targetUid, app.applicationId, {
+                invoiceStoragePath,
+                whatsappStatus: "sending"
+            });
+
+            const functions = getFunctions(undefined, "asia-south1");
+            const sendDocuments = httpsCallable(functions, "sendApplicationWhatsAppDocuments", {
+                timeout: 540000
+            });
+            requestStarted = true;
+            const result = await sendDocuments({
+                userId: targetUid,
+                applicationName: app.name,
+                subtotal: Number(app.subtotal || 0),
+                discountAmount: Number(app.discountAmount || 0),
+                total: Number(app.total || 0),
+                invoiceStoragePath,
+                documentStoragePaths: app.whatsappDocumentStoragePaths
+            });
+
+            const data = result.data || {};
+            const acceptedCount = Number(data.acceptedCount || 0);
+            const failedCount = Number(data.failedCount || 0);
+            const whatsappStatus = acceptedCount > 0
+                ? (failedCount > 0 ? "partial" : "accepted")
+                : "failed";
+            await changeSavedApplication(targetUid, app.applicationId, {
+                whatsappStatus,
+                whatsappBatchId: data.batchId || "",
+                whatsappAcceptedCount: acceptedCount,
+                whatsappFailedCount: failedCount
+            });
+        } catch (error) {
+            console.error("Background invoice/WhatsApp failed:", error);
+            // A timeout after calling the provider may mean it actually sent.
+            // Never retry automatically or add another application/ticket.
+            try {
+                await changeSavedApplication(targetUid, app.applicationId, {
+                    whatsappStatus: requestStarted ? "unknown" : "failed",
+                    whatsappError: String(error?.message || "Background processing failed").slice(0, 300)
+                });
+            } catch (statusError) {
+                console.error("Could not update WhatsApp status:", statusError);
+            }
+        }
+    };
+
+    const changeExistingApp = async (selected, action) => {
+        try {
+            const userRef = doc(db, "users", userId);
+            await runTransaction(db, async tx => {
+                const snap = await tx.get(userRef);
+                const apps = snap.data()?.applications || [];
+                const i = apps.findIndex(item => selected.applicationId
+                    ? item.applicationId === selected.applicationId
+                    : JSON.stringify(item) === JSON.stringify(selected));
+                if (i < 0) throw new Error("Application changed. Please try again.");
+                const next = [...apps];
+                if (action === "delete") next.splice(i, 1);
+                else next[i] = { ...next[i], paid: !next[i].paid };
+                tx.update(userRef, { applications: next });
+            });
         } catch (error) {
             console.error(error);
-            alert("Failed to add application.");
-        } finally {
-            setIsSubmittingApp(false);
+            alert("Application update failed. Check the network and try again.");
         }
     };
 
     const handleDeleteApp = async (index) => {
+        const selected = applications[index];
+        if (!selected || selected.applicationId === pendingAppId) return;
         if (!window.confirm("Delete this application?")) return;
-        const updated = user?.applications?.filter((_, i) => i !== index);
-        await updateDoc(doc(db, "users", userId), { applications: updated });
+        await changeExistingApp(selected, "delete");
     };
 
     const togglePaid = async (index) => {
-        const updated = [...(user?.applications || [])];
-        updated[index] = { ...updated[index], paid: !updated[index].paid };
-        await updateDoc(doc(db, "users", userId), { applications: updated });
+        const selected = applications[index];
+        if (!selected || selected.applicationId === pendingAppId) return;
+        await changeExistingApp(selected, "toggle");
     };
 
     // Download invoice using the exact OnlineWalaa invoice design from AdminInvoiceDashboard.
-    const handleDownloadInvoice = async (app, returnBlob = false) => {
-        setInvoiceData(app);
+    const handleDownloadInvoice = (app, returnBlob = false, customerName = user?.name || "Customer") => {
+        const job = invoiceQueueRef.current.then(() => generateInvoice(app, returnBlob, customerName));
+        invoiceQueueRef.current = job.catch(() => {});
+        return job;
+    };
 
-        await new Promise((resolve) =>
-            requestAnimationFrame(() =>
-                requestAnimationFrame(resolve)
-            )
-        );
+    const generateInvoice = async (app, returnBlob, customerName) => {
+        if (!mountedRef.current) throw new Error("Application page was closed before invoice generation.");
+        // Commit invoice DOM synchronously, then clone it before network/CPU work.
+        flushSync(() => setInvoiceData({ ...app, invoiceCustomerName: customerName }));
 
         let exportWrapper = null;
         let exportStyle = null;
 
         try {
-            const originalInvoice = document.querySelector(
-                ".exact-invoice-container"
-            );
+            const originalInvoice = invoiceElementRef.current;
 
             if (!originalInvoice) {
                 throw new Error("Invoice template not found.");
@@ -859,16 +1048,18 @@ export default function AddApplication({ userId, user }) {
             `;
             document.head.appendChild(exportStyle);
 
-            if (document.fonts?.ready) await document.fonts.ready;
+            if (document.fonts?.ready) {
+                await Promise.race([
+                    document.fonts.ready,
+                    new Promise(resolve => setTimeout(resolve, 2500))
+                ]);
+            }
 
-            await new Promise((resolve) =>
-                requestAnimationFrame(() =>
-                    requestAnimationFrame(resolve)
-                )
-            );
+            // Let UI paint before the expensive PDF rasterization.
+            await new Promise(resolve => setTimeout(resolve, 0));
 
             const canvas = await html2canvas(invoiceClone, {
-                scale: 2,
+                scale: returnBlob ? 1.4 : 2,
                 width: 794,
                 height: 1123,
                 windowWidth: 794,
@@ -905,7 +1096,7 @@ export default function AddApplication({ userId, user }) {
             const y = (pageHeight - imageHeight) / 2;
 
             pdf.addImage(
-                canvas.toDataURL("image/jpeg", 0.98),
+                canvas.toDataURL("image/jpeg", returnBlob ? 0.86 : 0.98),
                 "JPEG",
                 x,
                 y,
@@ -924,7 +1115,7 @@ export default function AddApplication({ userId, user }) {
             const datePart = validDate
                 .toLocaleDateString("en-IN")
                 .replace(/\//g, "-");
-            const safeName = String(user?.name || "Customer")
+            const safeName = String(customerName || "Customer")
                 .trim()
                 .replace(/[^a-zA-Z0-9_-]/g, "_")
                 .slice(0, 60) || "Customer";
@@ -943,7 +1134,7 @@ export default function AddApplication({ userId, user }) {
         } finally {
             if (exportWrapper) exportWrapper.remove();
             if (exportStyle) exportStyle.remove();
-            setInvoiceData(null);
+            if (mountedRef.current) setInvoiceData(null);
         }
     };
 
@@ -965,117 +1156,97 @@ export default function AddApplication({ userId, user }) {
     };
 
     const handleUploadDocs = async () => {
-        if (!user || docFiles.length === 0) return;
+        if (!user || !userId || !docFiles.length || docsUploadLockRef.current) return;
+        docsUploadLockRef.current = true;
         setIsUploadingDocs(true);
-        let uploaded = [];
-
+        const targetUid = userId;
+        const files = [...docFiles];
+        const metadata = [...docMeta];
+        const uploaded = [];
+        const uploadOne = async ({ file }, i) => {
+            const fileRef = ref(storage, `userDocs/${targetUid}/${makeId()}_${safeFileName(file.name)}`);
+            const task = uploadBytesResumable(fileRef, file);
+            await new Promise((resolve, reject) => {
+                task.on("state_changed", snapshot => {
+                    const progress = Math.round(snapshot.bytesTransferred / Math.max(1, snapshot.totalBytes) * 100);
+                    setDocMeta(prev => prev.map((item, index) => index === i
+                        ? { ...item, progress, status: "Uploading..." } : item));
+                }, reject, resolve);
+            });
+            const url = await getDownloadURL(task.snapshot.ref);
+            setDocMeta(prev => prev.map((item, index) => index === i
+                ? { ...item, progress: 100, status: "Done ✅" } : item));
+            return { url, name: file.name, size: (file.size / 1024).toFixed(1) + " KB",
+                type: file.type, title: metadata[i]?.title || file.name,
+                subtitle: metadata[i]?.subtitle || "" };
+        };
         try {
-            for (let i = 0; i < docFiles.length; i++) {
-                const file = docFiles[i].file;
-                const fileRef = ref(storage, `userDocs/${userId}/${Date.now()}_${file.name}`);
-                const uploadTask = uploadBytesResumable(fileRef, file);
-
-                await new Promise((resolve, reject) => {
-                    uploadTask.on("state_changed",
-                        (snapshot) => {
-                            const progress = (snapshot.bytesTransferred / snapshot.totalBytes) * 100;
-                            setDocMeta(prev => {
-                                const newMeta = [...prev];
-                                newMeta[i] = { ...newMeta[i], progress: Math.round(progress), status: "Uploading..." };
-                                return newMeta;
-                            });
-                        },
-                        reject,
-                        async () => {
-                            const url = await getDownloadURL(uploadTask.snapshot.ref);
-                            setDocMeta(prev => {
-                                const newMeta = [...prev];
-                                newMeta[i] = { ...newMeta[i], progress: 100, status: "Done ✅" };
-                                return newMeta;
-                            });
-
-                            uploaded.push({
-                                url,
-                                name: file.name,
-                                size: (file.size / 1024).toFixed(1) + " KB",
-                                type: file.type,
-                                title: docMeta[i]?.title || file.name,
-                                subtitle: docMeta[i]?.subtitle || ""
-                            });
-                            resolve();
-                        }
-                    );
-                });
+            for (let i = 0; i < files.length; i += 3) {
+                const batch = await Promise.all(files.slice(i, i + 3).map((item, index) => uploadOne(item, i + index)));
+                uploaded.push(...batch);
             }
-
-            const updatedDocs = [...(user?.documents || []), ...uploaded];
-            await updateDoc(doc(db, "users", userId), { documents: updatedDocs });
-
-            setDocFiles([]);
-            setDocMeta([]);
+            await updateDoc(doc(db, "users", targetUid), { documents: arrayUnion(...uploaded) });
+            if (mountedRef.current && activeUserRef.current === targetUid) {
+                setDocFiles([]);
+                setDocMeta([]);
+            }
         } catch (error) {
             console.error(error);
-            alert("Upload failed.");
+            alert("Upload failed. Check the connection and try again.");
         } finally {
-            setIsUploadingDocs(false);
+            docsUploadLockRef.current = false;
+            if (mountedRef.current) setIsUploadingDocs(false);
         }
     };
 
     const handleDeleteDoc = async (index) => {
-        if (!window.confirm("Delete this document?")) return;
-        const updatedDocs = user?.documents?.filter((_, i) => i !== index);
-        await updateDoc(doc(db, "users", userId), { documents: updatedDocs });
+        const selected = savedDocuments[index];
+        if (!selected || !window.confirm("Delete this document?")) return;
+        try {
+            await updateDoc(doc(db, "users", userId), { documents: arrayRemove(selected) });
+            setPreviewIndex(null);
+        } catch (error) {
+            console.error(error);
+            alert("Document delete failed.");
+        }
     };
+
+    const shownApplications = applications.map((app, i) => ({ app, i })).filter(({ app }) => {
+        const matchesSearch = [app.name, app.note, app.invoiceNumber].some(value =>
+            String(value || "").toLowerCase().includes(applicationSearch.trim().toLowerCase()));
+        return matchesSearch && (paymentFilter === "all" || Boolean(app.paid) === (paymentFilter === "paid"));
+    });
+    const shownDocuments = savedDocuments.map((d, i) => ({ d, i })).filter(({ d }) =>
+        [d.title, d.name, d.subtitle].some(value => String(value || "").toLowerCase().includes(documentSearch.trim().toLowerCase())));
+    const tabs = [
+        { id: "create", label: "Applications", detail: "Create & manage", icon: "application" },
+        { id: "upload", label: "Upload files", detail: "Add documents", icon: "upload" },
+        { id: "saved", label: "Saved files", detail: `${savedDocuments.length} saved`, icon: "folder" },
+        { id: "library", label: "PDF library", detail: "Category PDFs", icon: "library" }
+    ];
+    const closePreview = () => { setPreviewIndex(null); setZoom(1); };
 
     return (
         <div className="aa-wrapper">
-            <div className="aa-tabs-header">
+            <header className="aa-tabs-header">
                 <div className="aa-tabs-title-wrap">
-                    <span className="aa-tabs-eyebrow">SERVICE MANAGEMENT</span>
-                    <h1 className="aa-tabs-title">Manage User Services</h1>
-                    <p className="aa-tabs-subtitle">Create applications, upload documents and manage saved files.</p>
+                    <h1 className="aa-tabs-title">User services</h1>
+                    <p className="aa-tabs-subtitle">{user?.name ? `Managing services for ${user.name}` : "Create applications and organize documents."}</p>
                 </div>
-                <div className="aa-tabs-count">
-                    <strong>{user?.applications?.length || 0}</strong>
-                    <span>Applications</span>
+                <div className="aa-header-stats">
+                    <div className="aa-tabs-count"><span>Applications</span><strong>{applications.length}</strong></div>
+                    <div className="aa-tabs-count"><span>Saved files</span><strong>{savedDocuments.length}</strong></div>
                 </div>
-            </div>
+            </header>
 
-            <div
-                className="aa-tabs-nav"
-                role="tablist"
-                aria-label="Service management tabs"
-                style={{
-                    display: "flex",
-                    flexWrap: "nowrap",
-                    overflowX: "auto",
-                    overflowY: "hidden",
-                    width: "100%",
-                    maxWidth: "100%",
-                    gap: "10px",
-                    WebkitOverflowScrolling: "touch",
-                    scrollbarWidth: "thin",
-                    paddingBottom: "8px",
-                    boxSizing: "border-box"
-                }}
-            >
-                <button type="button" className={`aa-tab ${activeTab === "create" ? "active" : ""}`} style={{ flex: "0 0 auto", whiteSpace: "nowrap" }} onClick={() => setActiveTab("create")} role="tab" aria-selected={activeTab === "create"}>
-                    <span className="aa-tab-icon">✦</span>
-                    <span className="aa-tab-copy"><strong>Create Application</strong><small>New service entry</small></span>
-                </button>
-                <button type="button" className={`aa-tab ${activeTab === "upload" ? "active" : ""}`} style={{ flex: "0 0 auto", whiteSpace: "nowrap" }} onClick={() => setActiveTab("upload")} role="tab" aria-selected={activeTab === "upload"}>
-                    <span className="aa-tab-icon">↑</span>
-                    <span className="aa-tab-copy"><strong>Upload Documents</strong><small>Add files</small></span>
-                </button>
-                <button type="button" className={`aa-tab ${activeTab === "saved" ? "active" : ""}`} style={{ flex: "0 0 auto", whiteSpace: "nowrap" }} onClick={() => setActiveTab("saved")} role="tab" aria-selected={activeTab === "saved"}>
-                    <span className="aa-tab-icon">▣</span>
-                    <span className="aa-tab-copy"><strong>Saved Documents</strong><small>{user?.documents?.length || 0} saved</small></span>
-                </button>
-                <button type="button" className={`aa-tab ${activeTab === "library" ? "active" : ""}`} style={{ flex: "0 0 auto", whiteSpace: "nowrap" }} onClick={() => setActiveTab("library")} role="tab" aria-selected={activeTab === "library"}>
-                    <span className="aa-tab-icon">PDF</span>
-                    <span className="aa-tab-copy"><strong>PDF Library</strong><small>Manage category PDFs</small></span>
-                </button>
-            </div>
+            <nav className="aa-tabs-nav" aria-label="User services">
+                {tabs.map(tab => (
+                    <button type="button" key={tab.id} className={`aa-tab ${activeTab === tab.id ? "active" : ""}`} onClick={() => setActiveTab(tab.id)} aria-pressed={activeTab === tab.id}>
+                        <span className="aa-tab-icon"><ServiceIcon name={tab.icon} /></span>
+                        <span className="aa-tab-copy"><strong>{tab.label}</strong><small>{tab.detail}</small></span>
+                    </button>
+                ))}
+            </nav>
 
             {activeTab === "create" && (
                 <div className="aa-tab-panel">
@@ -1083,7 +1254,8 @@ export default function AddApplication({ userId, user }) {
                 <div className="aa-col-left">
                     {/* Add App Card */}
                     <div className="aa-card">
-                        <h2 className="aa-heading">Create Application</h2>
+                        <div className="aa-card-heading"><span className="aa-heading-icon"><ServiceIcon name="application" /></span><div><h2 className="aa-heading">Create application</h2><p>Enter service and payment details.</p></div></div>
+                        <fieldset disabled={isSubmittingApp} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
 
                         <div className="aa-form-group">
                             <label className="aa-label">Service Name</label>
@@ -1157,7 +1329,7 @@ export default function AddApplication({ userId, user }) {
                         <div className="aa-extras-box">
                             <div className="aa-extras-header">
                                 <span className="aa-subheading">Additional Services</span>
-                                <button className="aa-btn-text" onClick={addExtraService}>+ Add Item</button>
+                                <button type="button" className="aa-btn-text" onClick={addExtraService}>+ Add Item</button>
                             </div>
 
                             {extraServices.map((s, i) => (
@@ -1165,7 +1337,7 @@ export default function AddApplication({ userId, user }) {
                                     <input className="aa-input aa-flex-2" placeholder="Item Name" value={s.name} onChange={e => updateExtraService(i, "name", e.target.value)} />
                                     <input className="aa-input aa-flex-1" type="number" placeholder="Govt" value={s.govtFee} onChange={e => updateExtraService(i, "govtFee", e.target.value)} />
                                     <input className="aa-input aa-flex-1" type="number" placeholder="Fee" value={s.serviceCharge} onChange={e => updateExtraService(i, "serviceCharge", e.target.value)} />
-                                    <button className="aa-btn-del" onClick={() => removeExtraService(i)}>✕</button>
+                                    <button type="button" className="aa-btn-del" aria-label="Remove additional service" onClick={() => removeExtraService(i)}>✕</button>
                                 </div>
                             ))}
                         </div>
@@ -1242,7 +1414,7 @@ export default function AddApplication({ userId, user }) {
                             </div>
                             <div className="aa-form-group">
                                 <label className="aa-label">Extra PDFs for this application (Optional)</label>
-                                <input className="aa-file-input" type="file" accept="application/pdf,.pdf" multiple onChange={e => setIndividualPdfFiles(Array.from(e.target.files || []))} />
+                                <input key={`extra-${fileInputVersion}`} className="aa-file-input" type="file" accept="application/pdf,.pdf" multiple onChange={e => setIndividualPdfFiles(Array.from(e.target.files || []))} />
                                 {individualPdfFiles.length > 0 && <small>{individualPdfFiles.map(file => file.name).join(", ")}</small>}
                             </div>
                             <p style={{ margin: "6px 0 0", color: "#64748b", fontSize: "12px" }}>Files are saved with the application. WhatsApp PDF sending will be enabled after the Meta document template is approved.</p>
@@ -1252,55 +1424,70 @@ export default function AddApplication({ userId, user }) {
                         <div className="aa-file-row">
                             <div className="aa-form-group">
                                 <label className="aa-label">App Form (Optional)</label>
-                                <input className="aa-file-input" type="file" onChange={e => setFormFile(e.target.files[0])} />
+                                <input key={`form-${fileInputVersion}`} className="aa-file-input" type="file" onChange={e => setFormFile(e.target.files[0])} />
                             </div>
                             <div className="aa-form-group">
                                 <label className="aa-label">Support Doc (Optional)</label>
-                                <input className="aa-file-input" type="file" onChange={e => setDocFile(e.target.files[0])} />
+                                <input key={`doc-${fileInputVersion}`} className="aa-file-input" type="file" onChange={e => setDocFile(e.target.files[0])} />
                             </div>
                         </div>
 
                         {/* Total Area */}
                         <div className="aa-total-banner">
-                            <span>Subtotal: ₹{subtotal.toFixed(2)}</span>
-                            <p style={{ margin: "6px 0", color: "#16803c" }}>
-                                Discount: -₹{discountAmount.toFixed(2)}
-                            </p>
-                            <span>Final Amount</span>
-                            <h3>₹{total.toFixed(2)}</h3>
+                            <div className="aa-total-line"><span>Subtotal</span><strong>₹{subtotal.toFixed(2)}</strong></div>
+                            <div className="aa-total-line aa-discount-line"><span>Discount</span><strong>−₹{discountAmount.toFixed(2)}</strong></div>
+                            <div className="aa-total-final"><span>Final amount</span><h3>₹{total.toFixed(2)}</h3></div>
                         </div>
 
                         <button className="aa-btn-primary" onClick={handleAdd} disabled={isSubmittingApp}>
-                            {isSubmittingApp ? "Saving..." : "Submit Application"}
+                            {isSubmittingApp ? "Saving application…" : "Submit Application"}
                         </button>
+                        </fieldset>
+                        {saveNotice && (
+                            <div role="status" aria-live="polite" style={{
+                                marginTop: 10, padding: "10px 12px", borderRadius: 8, fontSize: 13,
+                                background: saveNotice.type === "success" ? "#ecfdf5" : saveNotice.type === "error" ? "#fef2f2" : "#fffbeb",
+                                color: saveNotice.type === "success" ? "#166534" : saveNotice.type === "error" ? "#991b1b" : "#92400e"
+                            }}>{saveNotice.text}</div>
+                        )}
+                        {backgroundCount > 0 && (
+                            <p role="status" style={{ color: "#64748b", fontSize: 12, marginTop: 8 }}>
+                                {backgroundCount} invoice/WhatsApp job(s) processing. Keep this page open until complete.
+                            </p>
+                        )}
                     </div>
                 </div>
                         <div className="aa-col-right">
                     {/* Applications List */}
                     <div className="aa-card">
-                        <h2 className="aa-heading">Current Applications</h2>
+                        <div className="aa-card-heading"><span className="aa-heading-icon"><ServiceIcon name="history" /></span><div><h2 className="aa-heading">Application history</h2><p>{applications.length} applications</p></div></div>
+                        <div className="aa-filter-row">
+                            <div className="aa-search"><ServiceIcon name="search" /><input type="search" aria-label="Search applications" placeholder="Search service, invoice or note" value={applicationSearch} onChange={e => setApplicationSearch(e.target.value)} /></div>
+                            <select className="aa-select" aria-label="Filter by payment status" value={paymentFilter} onChange={e => setPaymentFilter(e.target.value)}><option value="all">All payments</option><option value="paid">Paid</option><option value="pending">Pending</option></select>
+                        </div>
                         <div className="aa-list">
-                            {!user?.applications?.length && <div className="aa-empty">No applications filed yet.</div>}
+                            {!shownApplications.length && <div className="aa-empty"><ServiceIcon name="history" /><strong>{applications.length ? "No matching applications" : "No applications yet"}</strong><span>{applications.length ? "Try a different search or payment filter." : "New applications will appear here."}</span></div>}
 
-                            {user?.applications?.map((app, i) => (
-                                <div key={i} className="aa-list-item">
+                            {shownApplications.map(({ app, i }) => (
+                                <div key={app.applicationId || i} className="aa-list-item">
 
                                     <div className="aa-list-header">
                                         <div className="aa-list-title-group">
                                             <span className="aa-list-title">{app.name}</span>
-                                            <span className="aa-list-date">
-                                                <span className="aa-list-date">
-                                                    Filed: {formatInvoiceDate(app.date)}
-                                                </span>
-                                            </span>
+                                            {app.applicationId === pendingAppId ? (
+                                                <small style={{ color: "#9a6700" }}>⏳ Save pending</small>
+                                            ) : app.whatsappStatus && (
+                                                <small style={{ color: ["failed", "partial", "unknown"].includes(app.whatsappStatus) ? "#b45309" : "#64748b" }}>
+                                                    WhatsApp: {({ preparing: "Preparing invoice", sending: "Sending PDFs…", accepted: "Accepted by WhatsApp", partial: "Some PDFs not accepted", failed: "Failed — application saved", unknown: "Check WhatsApp logs before retry" })[app.whatsappStatus] || app.whatsappStatus}
+                                                </small>
+                                            )}
+                                            <span className="aa-list-date">{formatInvoiceDate(app.date)}</span>
                                         </div>
 
                                         <div className="aa-list-actions">
-                                            <button className="aa-btn-icon-blue" onClick={() => handleDownloadInvoice(app)} title="Download Invoice PDF">⬇️</button>
-                                            <span className={`aa-badge ${app.paid ? "aa-badge-paid" : "aa-badge-pending"}`} onClick={() => togglePaid(i)}>
-                                                {app.paid ? "Paid" : "Pending"}
-                                            </span>
-                                            <button className="aa-btn-icon-red" onClick={() => handleDeleteApp(i)} title="Delete">✕</button>
+                                            <button type="button" className={`aa-badge ${app.paid ? "aa-badge-paid" : "aa-badge-pending"}`} disabled={app.applicationId === pendingAppId} onClick={() => togglePaid(i)} title="Change payment status" aria-label={app.paid ? "Mark payment pending" : "Mark payment paid"}>{app.paid ? "Paid" : "Pending"}</button>
+                                            <button type="button" className="aa-btn-icon-blue" disabled={app.applicationId === pendingAppId} onClick={() => handleDownloadInvoice(app).catch(error => console.error(error))} title="Download Invoice PDF" aria-label="Download invoice"><ServiceIcon name="download" /></button>
+                                            <button type="button" className="aa-btn-icon-red" disabled={app.applicationId === pendingAppId} onClick={() => handleDeleteApp(i)} title="Delete application" aria-label="Delete application"><ServiceIcon name="trash" /></button>
                                         </div>
                                     </div>
 
@@ -1311,7 +1498,7 @@ export default function AddApplication({ userId, user }) {
                                         </div>
                                     )}
 
-                                    <div className="aa-list-price">₹{app.total}</div>
+                                    <div className="aa-list-price"><small>Total amount</small><strong>₹{app.total}</strong></div>
 
                                     {app.extraServices?.length > 0 && (
                                         <div className="aa-list-extras">
@@ -1337,20 +1524,17 @@ export default function AddApplication({ userId, user }) {
             {activeTab === "upload" && (
                 <div className="aa-tab-panel aa-single-panel">
                     <div className="aa-card aa-single-card">
-                        <div className="aa-panel-heading">
-                            <div>
-                                <span className="aa-tabs-eyebrow">DOCUMENT CENTER</span>
-                                <h2>Upload Documents</h2>
-                                <p>Select files, add details and upload them securely.</p>
-                            </div>
-                            <span className="aa-panel-icon">↑</span>
-                        </div>
+                        <div className="aa-card-heading"><span className="aa-heading-icon"><ServiceIcon name="upload" /></span><div><h2 className="aa-heading">Upload documents</h2><p>Select files, add details and confirm uploads.</p></div></div>
                     {/* Upload Documents Card */}
                     <div className="aa-card">
                         <h2 className="aa-heading">Upload Documents</h2>
                         <div className="aa-upload-trigger">
-                            <input type="file" id="aa-doc-upload" multiple onChange={handleFileSelect} hidden />
-                            <label htmlFor="aa-doc-upload" className="aa-btn-secondary">Browse Files to Upload</label>
+                            <label className="aa-upload-picker">
+                                <input type="file" multiple onChange={handleFileSelect} disabled={isUploadingDocs} aria-label="Choose documents to upload" />
+                                <span className="aa-upload-icon"><ServiceIcon name="upload" /></span>
+                                <strong>Choose files to upload</strong>
+                                <small>{isUploadingDocs ? "Upload in progress…" : "Browse your device • multiple files supported"}</small>
+                            </label>
                         </div>
 
                         {docFiles.length > 0 && (
@@ -1388,7 +1572,7 @@ export default function AddApplication({ userId, user }) {
             {activeTab === "library" && (
                 <div className="aa-tab-panel">
                     <div className="aa-card">
-                        <h2 className="aa-heading">Category-wise PDF Library</h2>
+                        <div className="aa-card-heading"><span className="aa-heading-icon"><ServiceIcon name="library" /></span><div><h2 className="aa-heading">PDF library</h2><p>Manage reusable documents by category.</p></div></div>
                         <p style={{ color: "#64748b", fontSize: "13px" }}>Ek baar category PDFs upload karein. Application banate waqt category select karne par ye documents automatically application ke saath link ho jayenge.</p>
                         <div className="aa-form-group">
                             <label className="aa-label">Create New Category</label>
@@ -1416,7 +1600,7 @@ export default function AddApplication({ userId, user }) {
                         </div>
                         <div className="aa-form-group">
                             <label className="aa-label">Upload PDF Files</label>
-                            <input className="aa-file-input" type="file" accept="application/pdf,.pdf" multiple onChange={e => setLibraryPdfFiles(Array.from(e.target.files || []))} />
+                            <input key={`library-${fileInputVersion}`} className="aa-file-input" type="file" accept="application/pdf,.pdf" multiple onChange={e => setLibraryPdfFiles(Array.from(e.target.files || []))} />
                             {libraryPdfFiles.length > 0 && <small>{libraryPdfFiles.length} PDF(s) selected</small>}
                         </div>
                         <button type="button" className="aa-btn-primary" onClick={uploadCategoryPdfs} disabled={isSavingLibrary}>{isSavingLibrary ? "Uploading..." : "Upload PDFs to Category"}</button>
@@ -1473,25 +1657,19 @@ export default function AddApplication({ userId, user }) {
             {activeTab === "saved" && (
                 <div className="aa-tab-panel aa-single-panel">
                     <div className="aa-card aa-single-card">
-                        <div className="aa-panel-heading">
-                            <div>
-                                <span className="aa-tabs-eyebrow">DOCUMENT VAULT</span>
-                                <h2>Saved Documents</h2>
-                                <p>View, download or delete uploaded documents.</p>
-                            </div>
-                            <span className="aa-panel-icon saved">▣</span>
-                        </div>
+                        <div className="aa-card-heading"><span className="aa-heading-icon"><ServiceIcon name="folder" /></span><div><h2 className="aa-heading">Saved documents</h2><p>View, download or delete uploaded files.</p></div></div>
                     {/* User Documents Grid */}
                     <div className="aa-card">
                         <h2 className="aa-heading">Saved Documents</h2>
-                        {!user?.documents?.length && <div className="aa-empty">No documents found.</div>}
+                        <div className="aa-search aa-doc-search"><ServiceIcon name="search" /><input type="search" aria-label="Search saved documents" placeholder="Search by file name or title" value={documentSearch} onChange={e => setDocumentSearch(e.target.value)} /></div>
+                        {!shownDocuments.length && <div className="aa-empty"><ServiceIcon name="folder" /><strong>{savedDocuments.length ? "No matching documents" : "No documents saved"}</strong><span>{savedDocuments.length ? "Try a different file name." : "Upload files to start building this user's document vault."}</span></div>}
 
                         <div className="aa-doc-grid">
-                            {user?.documents?.map((d, i) => (
+                            {shownDocuments.map(({ d, i }) => (
                                 <div key={i} className="aa-doc-card">
-                                    <div className="aa-doc-visual" onClick={() => setPreviewIndex(i)}>
-                                        {d.type.includes("image") ? <img src={d.url} alt={d.title} /> : <div className="aa-doc-pdf">PDF</div>}
-                                    </div>
+                                    <button type="button" className="aa-doc-visual" onClick={() => { setZoom(1); setPreviewIndex(i); }} aria-label={`Preview ${d.title || d.name || "document"}`}>
+                                        {String(d.type || "").includes("image") ? <img src={d.url} alt={d.title || d.name || "Document"} loading="lazy" /> : <span className="aa-doc-pdf"><ServiceIcon name="file" /><strong>{d.type === "application/pdf" ? "PDF" : "FILE"}</strong></span>}
+                                    </button>
                                     <div className="aa-doc-details">
                                         <span className="aa-doc-title" title={d.title || d.name}>{d.title || d.name}</span>
                                         {d.subtitle && <span className="aa-doc-sub">{d.subtitle}</span>}
@@ -1503,8 +1681,8 @@ export default function AddApplication({ userId, user }) {
                                                 </span>
                                             </div>
                                             <div className="aa-doc-btns">
-                                                <a href={d.url} download className="aa-btn-icon-blue" title="Download">⬇</a>
-                                                <button className="aa-btn-icon-red" onClick={() => handleDeleteDoc(i)} title="Delete">🗑</button>
+                                                <a href={d.url} download className="aa-btn-icon-blue" title="Download" aria-label="Download document"><ServiceIcon name="download" /></a>
+                                                <button type="button" className="aa-btn-icon-red" onClick={() => handleDeleteDoc(i)} title="Delete" aria-label="Delete document"><ServiceIcon name="trash" /></button>
                                             </div>
                                         </div>
                                     </div>
@@ -1518,34 +1696,36 @@ export default function AddApplication({ userId, user }) {
             )}
 
             {/* --- MEDIA VIEWER MODAL --- */}
-            {previewIndex !== null && (
-                <div className="aa-modal">
+            {previewOpen && (
+                <dialog ref={previewDialogRef} className="aa-modal" aria-label="Document preview" onCancel={e => { e.preventDefault(); closePreview(); }}>
                     <div className="aa-modal-header">
-                        <div className="aa-zoom-tools">
-                            <button onClick={() => setZoom(z => z + 0.25)}>+</button>
-                            <button onClick={() => setZoom(z => Math.max(1, z - 0.25))}>-</button>
+                        <div className="aa-preview-title"><strong>{savedDocuments[previewIndex].title || savedDocuments[previewIndex].name || "Document"}</strong><small>{previewIndex + 1} / {savedDocuments.length}</small></div>
+                        {String(savedDocuments[previewIndex].type || "").includes("image") && <div className="aa-zoom-tools">
+                            <button type="button" aria-label="Zoom out" onClick={() => setZoom(z => Math.max(1, z - 0.25))}>−</button>
                             <span className="aa-zoom-level">{Math.round(zoom * 100)}%</span>
-                        </div>
-                        <button className="aa-modal-close" onClick={() => { setPreviewIndex(null); setZoom(1); }}>✕</button>
+                            <button type="button" aria-label="Zoom in" onClick={() => setZoom(z => Math.min(4, z + 0.25))}>+</button>
+                        </div>}
+                        <button type="button" className="aa-modal-close" aria-label="Close preview" onClick={closePreview}><ServiceIcon name="close" /></button>
                     </div>
-
-                    <button className="aa-nav-btn aa-nav-left" onClick={() => setPreviewIndex((previewIndex - 1 + user.documents.length) % user.documents.length)}>◀</button>
-                    <button className="aa-nav-btn aa-nav-right" onClick={() => setPreviewIndex((previewIndex + 1) % user.documents.length)}>▶</button>
-
                     <div className="aa-viewer">
-                        {user.documents[previewIndex]?.type.includes("image") ? (
-                            <img src={user.documents[previewIndex].url} style={{ transform: `scale(${zoom})` }} alt="preview" />
+                        {String(savedDocuments[previewIndex].type || "").includes("image") ? (
+                            <img src={savedDocuments[previewIndex].url} style={{ width: `${zoom * 100}%`, maxWidth: zoom === 1 ? "100%" : "none", maxHeight: zoom === 1 ? "100%" : "none" }} alt="Document preview" />
                         ) : (
-                            <iframe src={user.documents[previewIndex].url} title="document" />
+                            <iframe src={savedDocuments[previewIndex].url} title="Document preview" />
                         )}
                     </div>
-                </div>
+                    <div className="aa-preview-footer">
+                        <button type="button" className="aa-btn-secondary" disabled={savedDocuments.length < 2} onClick={() => { setZoom(1); setPreviewIndex((previewIndex - 1 + savedDocuments.length) % savedDocuments.length); }}>‹ Previous</button>
+                        <a href={savedDocuments[previewIndex].url} download className="aa-btn-secondary"><ServiceIcon name="download" /> Download</a>
+                        <button type="button" className="aa-btn-secondary" disabled={savedDocuments.length < 2} onClick={() => { setZoom(1); setPreviewIndex((previewIndex + 1) % savedDocuments.length); }}>Next ›</button>
+                    </div>
+                </dialog>
             )}
 
             {/* Exact OnlineWalaa invoice template used for both preview and PDF export */}
             <div className="aa-print-only">
                 {invoiceData && (
-                    <div className="exact-invoice-container" style={{ marginTop: "-90px" }}>
+                    <div ref={invoiceElementRef} className="exact-invoice-container" style={{ marginTop: "-90px" }}>
                         <div className="top-wave-container">
                             <svg viewBox="0 0 500 250" className="top-svg" preserveAspectRatio="none">
                                 <path d="M 500 0 L 150 0 C 150 150, 300 220, 500 120 Z" fill="#f59e0b" />
@@ -1564,7 +1744,7 @@ export default function AddApplication({ userId, user }) {
                                 </div>
                                 <div className="bill-to-box">
                                     <p className="sub-label">ग्राहकाचे नाव:</p>
-                                    <h3 className="client-name">{user?.name || "Customer"}</h3>
+                                    <h3 className="client-name">{invoiceData.invoiceCustomerName || "Customer"}</h3>
                                 </div>
                             </div>
                             <div className="right-head">

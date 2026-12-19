@@ -1,66 +1,124 @@
-.addUser {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 15px;
+/* Scoped Add User styles — OnlineWalaa Admin Panel */
+.addUser.owau {
+  --owau-blue: #005ce6;
+  --owau-text: #18263c;
+  --owau-muted: #64748b;
+  --owau-border: #dbe4ef;
+  --owau-orange: #ff8c00;
+  display: grid;
+  gap: 16px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  color: var(--owau-text);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: left;
+  box-sizing: border-box;
 }
-
-/* Title */
-.addUser h3 {
-  margin-bottom: 5px;
-  font-size: 16px;
+.owau *, .owau *::before, .owau *::after { box-sizing: border-box; }
+.owau :where(input,select,button) { font: inherit; }
+.owau .owau-intro { display: flex; align-items: center; gap: 12px; padding: 12px; background: #f0f6ff; border: 1px solid #e0ebfc; border-radius: 12px; }
+.owau .owau-intro-icon { display: grid; place-items: center; width: 42px; height: 42px; flex: 0 0 42px; border-radius: 10px; background: #dceaff; color: var(--owau-blue); }
+.owau .owau-intro-icon svg { width: 24px; height: 24px; }
+.owau .owau-intro p { margin: 0; color: #405775; font-size: 13px; line-height: 1.5; }
+.owau .owau-fields { display: grid; gap: 15px; padding: 0; margin: 0; border: 0; min-width: 0; }
+.owau .owau-field { display: grid; gap: 6px; min-width: 0; align-content: start; }
+.owau .owau-field label { display: flex; gap: 5px; align-items: baseline; flex-wrap: wrap; color: #344861; font-size: 13px; font-weight: 750; }
+.owau .owau-required { color: #bf3b35; }
+.owau .owau-optional { color: #73839a; font-size: 11px; font-weight: 500; }
+.owau .owau-input-shell {
+  display: flex; align-items: center; gap: 9px;
+  min-width: 0; min-height: 47px; padding: 0 12px;
+  background: #fff; border: 1px solid var(--owau-border);
+  border-radius: 9px; color: #74879f;
+  transition: border-color .15s, box-shadow .15s;
 }
-
-/* Inputs */
-.addUser input,
-.addUser select {
-  padding: 8px;
-  border-radius: 8px;
-  border: 1px solid #ddd;
-  font-size: 13px;
-  outline: none;
+.owau .owau-input-shell svg { width: 19px; height: 19px; flex: 0 0 19px; }
+.owau .owau-input-shell input {
+  width: 100%; min-width: 0; padding: 11px 0; margin: 0;
+  background: transparent; color: var(--owau-text); border: 0;
+  border-radius: 0; box-shadow: none; outline: none;
+  font-size: 14px; line-height: 1.4;
 }
-
-/* Focus */
-.addUser input:focus,
-.addUser select:focus {
-  border-color: #0b5ed7;
+.owau .owau-input-shell input::placeholder { color: #8491a5; opacity: 1; }
+.owau .owau-prefix { flex-shrink: 0; border-right: 1px solid #e0e7ef; padding-right: 9px; color: #344861; font-size: 13px; font-weight: 700; }
+.owau .owau-input-shell:focus-within, .owau .owau-field select:focus { border-color: var(--owau-blue); box-shadow: 0 0 0 3px #005ce614; outline: 0; }
+.owau .owau-input-shell input:focus-visible { outline: 0; }
+.owau .owau-input-shell:has(input[aria-invalid="true"]) { border-color: #d85353; background: #fffafa; }
+.owau .owau-field-error { color: #b4232b; font-size: 12px; line-height: 1.35; }
+.owau .owau-row { display: grid; grid-template-columns: minmax(0, .85fr) minmax(0, 1.4fr); gap: 12px; }
+.owau .owau-field select {
+  width: 100%; min-width: 0; min-height: 47px;
+  padding: 10px 30px 10px 11px; border: 1px solid var(--owau-border);
+  border-radius: 9px; background-color: #fff; color: var(--owau-text);
+  font-size: 13px; cursor: pointer; outline: none; text-overflow: ellipsis;
 }
-
-/* Button */
-.addUser button {
-  margin-top: 8px;
-  padding: 8px;
-  border: none;
-  border-radius: 8px;
-
-  background: linear-gradient(90deg, #0b5ed7, #ffd54f);
-  color: white;
-
-  font-size: 13px;
-  cursor: pointer;
-
-  transition: 0.2s;
+.owau .owau-alert { padding: 11px 13px; border-radius: 9px; background: #fff2f2; border: 1px solid #f1c6c6; color: #a52c32; font-size: 13px; overflow-wrap: anywhere; }
+.owau .owau-role-note { display: flex; align-items: flex-start; gap: 9px; padding: 10px 12px; background: #fff7e9; color: #895008; border: 1px solid #f6dfb6; border-radius: 9px; font-size: 12px; }
+.owau .owau-role-note svg { width: 18px; height: 18px; flex: 0 0 18px; }
+.owau .owau-submit {
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  margin: 2px 0 0; padding: 12px 18px; min-height: 48px; width: 100%;
+  border: 1px solid #005ce6; border-radius: 10px;
+  background: #005ce6; color: white; font-size: 14px;
+  font-weight: 750; line-height: 1.3; cursor: pointer;
+  box-shadow: 0 5px 12px #005ce623;
+  transition: background .15s, box-shadow .15s;
 }
+.owau .owau-submit svg { width: 20px; height: 20px; }
+.owau .owau-submit:hover:not(:disabled) { background: #004cbe; box-shadow: 0 6px 16px #005ce633; }
+.owau .owau-submit:focus-visible { outline: 3px solid #9ac2fe; outline-offset: 3px; }
+.owau .owau-submit:disabled { opacity: .7; cursor: wait; }
+.owau .owau-fields:disabled { opacity: .8; }
+.owau .owau-spinner { width: 17px; height: 17px; border: 2px solid #ffffff55; border-top-color: white; border-radius: 50%; animation: owau-spin .75s linear infinite; }
+@keyframes owau-spin { to { transform: rotate(360deg); } }
 
-/* Hover */
-.addUser button:hover {
-  opacity: 0.9;
+/* Fix only the parent Create User dialog, not the drawer or other modals.
+   Explicit inset + margin override global dialog/reset styles. */
+.owad dialog.owad-user-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  box-sizing: border-box;
+  width: min(540px, calc(100% - 32px));
+  height: fit-content;
+  min-width: 0;
+  max-width: calc(100% - 32px);
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  border: 0;
+  border-radius: 16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: #fff;
+  box-shadow: 0 22px 75px #14243e45;
 }
-
-/* Disabled */
-.addUser button:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
+.owad dialog.owad-user-dialog::backdrop { background: #12213b91; }
+.owad .owad-user-dialog .owad-dialog-header {
+  position: sticky; top: 0; z-index: 1; padding: 16px 21px;
+  border-bottom: 1px solid #e5ebf3; background: #fff;
 }
-
-/* 📱 MOBILE */
-@media (max-width: 480px) {
-  .addUser {
-    padding: 10px;
+.owad .owad-user-dialog .owad-dialog-header h2 { font-size: 19px; line-height: 1.3; font-weight: 800; margin: 0; }
+.owad .owad-user-dialog .owad-dialog-body { padding: 20px 21px 22px; }
+@media (max-width: 560px) {
+  .owad dialog.owad-user-dialog {
+    width: calc(100% - 20px); max-width: calc(100% - 20px);
+    max-height: calc(100vh - 20px); max-height: calc(100dvh - 20px);
+    border-radius: 13px;
   }
-
-  .addUser h3 {
-    font-size: 14px;
-  }
+  .owad .owad-user-dialog .owad-dialog-header { padding: 12px 14px; }
+  .owad .owad-user-dialog .owad-dialog-body { padding: 14px; }
+  .addUser.owau, .owau .owau-fields { gap: 12px; }
+  .owau .owau-input-shell input, .owau .owau-field select { font-size: 16px; }
+  .owau .owau-row { grid-template-columns: minmax(0,1fr); gap: 12px; }
+  .owau .owau-intro { padding: 10px; }
+  .owau .owau-intro p { font-size: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .owau .owau-submit, .owau .owau-input-shell { transition: none; }
+  .owau .owau-spinner { animation: none; }
 }
